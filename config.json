@@ -1,0 +1,8 @@
+{
+    "mod_name": "BetterQuickChat",
+    "display_name": "快捷发言自定义",
+    "version": "1.2.0",
+    "author": "CPY",
+    "description": "把游戏的快捷发言改成你自己想要的样子：表情、文字、气泡颜色、位置都能改，最多 9 条，单条发言最长 5 字；还可以屏蔽快捷发言消息气泡。打开 设置 → 操作 → 自定义快捷发言 即可编辑。需要游戏 0.70 及以上。",
+    "aux_script": "QuickChat.gd"
+}
