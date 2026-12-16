@@ -1,0 +1,984 @@
+extends Node
+## BetterQuickChat — 自定义快捷发言（0.70+）
+## 通过 ModLoader 的 aux_script 接口加载：apply(mod_root) 启用，reset() 停用。
+##
+## 做法：游戏里「快捷发言」那 5 个按钮就是普通节点，表情/内容/颜色都是可写属性。
+## 本 mod 启动时读 user://BetterQuickChat.json，把自定义内容写进这些按钮；
+## 不够就追加新按钮（最多 9 个，对应数字键 1-9），多了就隐藏。
+## 另外可以隐藏本地快捷发言气泡，并拖动整列快捷发言的位置（会保存到配置文件）。
+
+const MOD_TAG := "[QuickChat]"
+const CONFIG_PATH := "user://BetterQuickChat.json"
+const FAST_BTN_SCENE := "res://Scene/ShowMessage/one_fast_message_button.tscn"
+const SETTINGS_PAGE := "操作"
+const MAX_SLOTS := 9
+const MAX_ICON_LEN := 6
+const MAX_MESSAGE_LEN := 5
+const ROW_HEIGHT := 42.0
+const DEFAULT_BOX_POS := Vector2(330, 36)
+
+var _entries: Array = []
+var _draft: Array = []
+var _defaults: Array = []
+
+var _box: VBoxContainer
+var _buttons: Array = []
+var _extras: Array = []
+var _originals: Array = []
+var _orig_restore: Array = []
+var _box_min := Vector2.ZERO
+var _box_size := Vector2.ZERO
+
+var _settings_btn: Button
+
+var _layer: CanvasLayer
+var _rows_box: VBoxContainer
+var _add_btn: Button
+var _shield_check: CheckBox
+var _layout_btn: Button
+var _ui_open := false
+var _booted := false
+
+var _shield_messages := false
+var _layout_enabled := false
+var _layout_norm := Vector2.ZERO
+
+var _chat_panel: Window
+var _layout_layer: CanvasLayer
+var _layout_preview: PanelContainer
+var _layout_ui_open := false
+var _layout_dragging := false
+var _layout_drag_touch := false
+var _layout_drag_index := -1
+var _layout_drag_offset := Vector2.ZERO
+
+
+# ============================ 生命周期 ============================
+
+func apply(_mod_root: String) -> void:
+	_booted = true
+	process_priority = 1000
+	set_process(true)
+	_ensure_box()
+	if _box == null:
+		push_warning(MOD_TAG + " 找不到快捷发言容器，稍后重试")
+		return
+	_init_mod()
+
+
+func _init_mod() -> void:
+	if not _originals.is_empty():
+		return
+	_capture_originals()
+	_entries = _load_entries()
+	if _entries.is_empty():
+		_entries = _clone_entries(_defaults)
+	_load_options()
+	_apply_entries()
+	_ensure_settings_button()
+	if _shield_messages:
+		_apply_shield(true)
+	if _layout_enabled:
+		_enter_layout_runtime()
+
+
+func reset() -> void:
+	_booted = false
+	set_process(false)
+	_close_layout_ui()
+	_apply_shield(false)
+	if is_instance_valid(_chat_panel):
+		_leave_layout_runtime()
+		if _chat_panel.visibility_changed.is_connected(_on_chat_visibility_changed):
+			_chat_panel.visibility_changed.disconnect(_on_chat_visibility_changed)
+	_chat_panel = null
+	_hide_ui()
+	if is_instance_valid(_layer):
+		_layer.visible = false
+		_layer.queue_free()
+	_layer = null
+	_rows_box = null
+	_add_btn = null
+	_ui_open = false
+
+	if is_instance_valid(_settings_btn):
+		var parent = _settings_btn.get_parent()
+		if parent != null:
+			parent.remove_child(_settings_btn)
+		_settings_btn.queue_free()
+	_settings_btn = null
+
+	for b in _extras:
+		if not is_instance_valid(b):
+			continue
+		var p = b.get_parent()
+		if p != null:
+			p.remove_child(b)
+		b.queue_free()
+	_extras.clear()
+
+	if is_instance_valid(_box):
+		for i in range(_originals.size()):
+			var b = _originals[i]
+			if not is_instance_valid(b):
+				continue
+			var d: Dictionary = _orig_restore[i]
+			b.text = str(d.get("text", ""))
+			b.set("message", d.get("message"))
+			b.set("color", d.get("color"))
+			b.set("index", d.get("index"))
+			b.visible = bool(d.get("visible", true))
+			b.set_process_input(bool(d.get("input", true)))
+			b.set("clip_text", bool(d.get("clip", false)))
+		_box.custom_minimum_size = _box_min
+		if _box_size.x > 1.0 and _box_size.y > 1.0:
+			_box.size = _box_size
+
+	_buttons.clear()
+	_originals.clear()
+	_orig_restore.clear()
+	_shield_check = null
+	_layout_btn = null
+
+
+func _process(_delta: float) -> void:
+	if not _booted:
+		return
+	if _box == null or not is_instance_valid(_box):
+		_ensure_box()
+		if is_instance_valid(_box):
+			_init_mod()
+		return
+	# 设置面板可能晚于 mod 初始化，保险起见持续检查
+	if not is_instance_valid(_settings_btn):
+		_ensure_settings_button()
+	if _layout_enabled:
+		if is_instance_valid(_chat_panel) and _chat_panel.is_processing():
+			_chat_panel.set_process(false)
+		_apply_layout_position()
+	if _shield_messages:
+		_apply_shield(true)
+
+
+# ============================ 快捷发言容器 ============================
+
+func _ensure_box() -> void:
+	if is_instance_valid(_box):
+		return
+	if not is_instance_valid(GameCanvs):
+		return
+	var pm = GameCanvs.player_message
+	if pm != null and is_instance_valid(pm):
+		if _chat_panel != pm:
+			if is_instance_valid(_chat_panel) and _chat_panel.visibility_changed.is_connected(_on_chat_visibility_changed):
+				_chat_panel.visibility_changed.disconnect(_on_chat_visibility_changed)
+			_chat_panel = pm
+		if not _chat_panel.visibility_changed.is_connected(_on_chat_visibility_changed):
+			_chat_panel.visibility_changed.connect(_on_chat_visibility_changed)
+		var fb = pm.get("fast_message_box")
+		if fb is VBoxContainer:
+			_box = fb
+			return
+	var fallback = GameCanvs.get_node_or_null(NodePath("MessageControl/FastMessageBox"))
+	if fallback is VBoxContainer:
+		_box = fallback
+
+
+func _capture_originals() -> void:
+	_originals.clear()
+	_orig_restore.clear()
+	_buttons.clear()
+
+	for c in _box.get_children():
+		if not (c is Button):
+			continue
+		var btn: Button = c
+		_originals.append(btn)
+		_orig_restore.append({
+			"text": btn.text,
+			"message": btn.get("message"),
+			"color": btn.get("color"),
+			"index": btn.get("index"),
+			"visible": btn.visible,
+			"input": btn.is_processing_input(),
+			"clip": btn.clip_text,
+		})
+
+	_buttons = _originals.duplicate()
+	_box_min = _box.custom_minimum_size
+	_box_size = _box.size
+
+	_defaults.clear()
+	for i in range(_originals.size()):
+		var d: Dictionary = _orig_restore[i]
+		_defaults.append({
+			"icon": str(d.get("text", "")),
+			"message": str(d.get("message", "")),
+			"color": d.get("color", Color.WHITE),
+		})
+
+
+func _make_extra_button():
+	var scene = load(FAST_BTN_SCENE)
+	if scene == null:
+		return null
+	var b = scene.instantiate()
+	if b == null:
+		return null
+	if b is Button:
+		b.name = "BQC_Fast_%d" % (_extras.size() + 6)
+	_extras.append(b)
+	_box.add_child(b)
+	return b
+
+
+func _apply_entries() -> void:
+	if not is_instance_valid(_box):
+		return
+
+	var need: int = clampi(_entries.size(), 0, MAX_SLOTS)
+	while _buttons.size() < need:
+		var b = _make_extra_button()
+		if b == null:
+			break
+		_buttons.append(b)
+
+	for i in range(_buttons.size()):
+		var b = _buttons[i]
+		if not is_instance_valid(b):
+			continue
+		if i < need:
+			var e: Dictionary = _entries[i]
+			b.text = str(e.get("icon", ""))
+			b.set("message", str(e.get("message", "")).substr(0, MAX_MESSAGE_LEN))
+			b.set("color", e.get("color", Color.WHITE))
+			b.set("clip_text", true)
+			b.visible = true
+			b.set_process_input(true)
+		else:
+			b.visible = false
+			b.set_process_input(false)
+
+	# 按钮多了容器要够高，否则竖排会超出
+	var base_w: float = _box_size.x if _box_size.x > 1.0 else 41.0
+	var base_h: float = _box_size.y if _box_size.y > 1.0 else 286.0
+	var need_h: float = _box.get_combined_minimum_size().y
+	var min_h: float = maxf(base_h, need_h)
+	_box.custom_minimum_size = Vector2(_box_min.x, min_h)
+	_box.size = Vector2(base_w, min_h)
+
+
+# ============================ 数据读写 ============================
+
+func _clone_entries(src: Array) -> Array:
+	var out: Array = []
+	for e in src:
+		out.append({
+			"icon": str(e.get("icon", "")),
+			"message": str(e.get("message", "")),
+			"color": e.get("color", Color(1, 1, 1)),
+		})
+	return out
+
+
+func _load_entries() -> Array:
+	var out: Array = []
+	if not FileAccess.file_exists(CONFIG_PATH):
+		return out
+	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
+	if f == null:
+		return out
+	var text := f.get_as_text()
+	f.close()
+	var data = JSON.parse_string(text)
+	if not (data is Dictionary):
+		return out
+	var arr = data.get("slots", [])
+	if not (arr is Array):
+		return out
+
+	for raw in arr:
+		if not (raw is Dictionary):
+			continue
+		var icon := str(raw.get("icon", ""))
+		var msg := str(raw.get("message", "")).substr(0, MAX_MESSAGE_LEN)
+		if msg == "":
+			continue
+		var col := Color(1, 1, 1)
+		var col_v = raw.get("color", [1, 1, 1])
+		if col_v is Array and col_v.size() >= 3:
+			col = Color(float(col_v[0]), float(col_v[1]), float(col_v[2]))
+		out.append({"icon": icon, "message": msg, "color": col})
+		if out.size() >= MAX_SLOTS:
+			break
+	return out
+
+
+func _load_options() -> void:
+	_shield_messages = false
+	_layout_enabled = false
+	_layout_norm = Vector2.ZERO
+	if not FileAccess.file_exists(CONFIG_PATH):
+		return
+	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
+	if f == null:
+		return
+	var text := f.get_as_text()
+	f.close()
+	var data = JSON.parse_string(text)
+	if not (data is Dictionary):
+		return
+
+	_shield_messages = bool(data.get("shield_messages", false))
+
+	var layout = data.get("layout", {})
+	if layout is Dictionary and bool(layout.get("enabled", false)):
+		var x := float(layout.get("x", 0.0))
+		var y := float(layout.get("y", 0.0))
+		_layout_norm = Vector2(clampf(x, 0.0, 1.0), clampf(y, 0.0, 1.0))
+		_layout_enabled = true
+
+
+func _write_state() -> void:
+	var slots: Array = []
+	for e in _entries:
+		var c: Color = e.get("color", Color(1, 1, 1))
+		slots.append({
+			"icon": str(e.get("icon", "")),
+			"message": str(e.get("message", "")),
+			"color": [c.r, c.g, c.b],
+		})
+	var f := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(JSON.stringify({
+		"slots": slots,
+		"shield_messages": _shield_messages,
+		"layout": {
+			"enabled": _layout_enabled,
+			"x": _layout_norm.x,
+			"y": _layout_norm.y,
+		},
+	}, "\t"))
+	f.close()
+
+
+func uninstall(_mod_root: String) -> void:
+	if FileAccess.file_exists(CONFIG_PATH):
+		DirAccess.remove_absolute(CONFIG_PATH)
+
+
+# ============================ 屏蔽与位置 ============================
+
+func _apply_shield(on: bool) -> void:
+	if not is_instance_valid(Game):
+		return
+	var players = Game.get("players")
+	if not (players is Array):
+		return
+	for p in players:
+		if not is_instance_valid(p):
+			continue
+		var bubble = p.get("player_message")
+		if bubble is Label:
+			bubble.visible = not on
+
+
+func _box_viewport_size() -> Vector2:
+	var vp := get_viewport()
+	if vp == null:
+		return Vector2.ZERO
+	return vp.get_visible_rect().size
+
+
+func _default_box_pos() -> Vector2:
+	if is_instance_valid(_chat_panel):
+		return Vector2(
+			float(_chat_panel.position.x) + float(_chat_panel.size.x) + 30.0,
+			float(_chat_panel.position.y)
+		)
+	if is_instance_valid(_box):
+		return _box.position
+	return DEFAULT_BOX_POS
+
+
+func _clamp_fast_box_pos(pos: Vector2, box_size: Vector2) -> Vector2:
+	var vp := _box_viewport_size()
+	if vp.x <= 0.0 or vp.y <= 0.0:
+		return pos
+	var s := box_size
+	if s.x <= 0.0:
+		s.x = 41.0
+	if s.y <= 0.0:
+		s.y = 286.0
+	return Vector2(
+		clampf(pos.x, 0.0, maxf(0.0, vp.x - s.x)),
+		clampf(pos.y, 0.0, maxf(0.0, vp.y - s.y))
+	)
+
+
+func _apply_layout_position() -> void:
+	if not is_instance_valid(_box):
+		return
+	var vp := _box_viewport_size()
+	if vp.x <= 0.0 or vp.y <= 0.0:
+		return
+	_box.position = _clamp_fast_box_pos(_layout_norm * vp, _box.size)
+
+
+func _enter_layout_runtime() -> void:
+	if is_instance_valid(_chat_panel):
+		_chat_panel.set_process(false)
+	_apply_layout_position()
+
+
+func _leave_layout_runtime() -> void:
+	if is_instance_valid(_chat_panel):
+		_chat_panel.set_process(_chat_panel.visible)
+	if is_instance_valid(_box):
+		_box.position = _clamp_fast_box_pos(_default_box_pos(), _box.size)
+
+
+func _on_chat_visibility_changed() -> void:
+	if not _booted or not _layout_enabled:
+		return
+	if is_instance_valid(_chat_panel):
+		_chat_panel.set_process(false)
+	_apply_layout_position()
+
+
+func _clamp_layout_preview_pos(pos: Vector2) -> Vector2:
+	var vp := _box_viewport_size()
+	var s := Vector2(72.0, 286.0)
+	if is_instance_valid(_layout_preview):
+		s = _layout_preview.size
+	if vp.x <= 0.0 or vp.y <= 0.0:
+		return pos
+	return Vector2(
+		clampf(pos.x, 0.0, maxf(0.0, vp.x - s.x)),
+		clampf(pos.y, 0.0, maxf(0.0, vp.y - s.y))
+	)
+
+
+func _open_layout_ui() -> void:
+	if is_instance_valid(_layout_layer):
+		return
+	var vp := _box_viewport_size()
+	if vp.x <= 0.0 or vp.y <= 0.0:
+		return
+
+	_layout_layer = CanvasLayer.new()
+	_layout_layer.name = "BQC_LayoutLayer"
+	_layout_layer.layer = 110
+	get_tree().root.add_child(_layout_layer)
+	_layout_ui_open = true
+
+	var root := Control.new()
+	root.name = "BQCLayoutRoot"
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.position = Vector2.ZERO
+	root.size = vp
+	_layout_layer.add_child(root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.82)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	dim.position = Vector2.ZERO
+	dim.size = vp
+	root.add_child(dim)
+
+	var hint := Label.new()
+	hint.text = "拖动整列快捷发言到合适的位置；保存后立即生效"
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint.add_theme_font_size_override("font_size", 22)
+	hint.position = Vector2(20.0, 18.0)
+	hint.size = Vector2(maxf(200.0, vp.x - 40.0), 40.0)
+	root.add_child(hint)
+
+	var preview := PanelContainer.new()
+	preview.name = "BQCLayoutPreview"
+	preview.mouse_filter = Control.MOUSE_FILTER_STOP
+	var pstyle := StyleBoxFlat.new()
+	pstyle.bg_color = Color(0.08, 0.09, 0.12, 0.96)
+	pstyle.border_color = Color(1, 1, 1, 0.35)
+	pstyle.set_border_width_all(1)
+	pstyle.set_corner_radius_all(8)
+	pstyle.content_margin_left = 6.0
+	pstyle.content_margin_right = 6.0
+	pstyle.content_margin_top = 6.0
+	pstyle.content_margin_bottom = 6.0
+	preview.add_theme_stylebox_override("panel", pstyle)
+	root.add_child(preview)
+	_layout_preview = preview
+
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 6)
+	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	preview.add_child(col)
+
+	var preview_entries: Array = _entries if not _entries.is_empty() else _defaults
+	if preview_entries.is_empty():
+		preview_entries = [{"icon": "🙏"}]
+	for e in preview_entries:
+		var b := Button.new()
+		b.text = str(e.get("icon", ""))
+		b.custom_minimum_size = Vector2(60, 40)
+		b.focus_mode = Control.FOCUS_NONE
+		b.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		b.add_theme_font_size_override("font_size", 22)
+		col.add_child(b)
+
+	var preview_h: float = 286.0
+	if is_instance_valid(_box) and _box.size.y > 1.0:
+		preview_h = _box.size.y
+	preview.size = Vector2(72.0, maxf(preview_h, 46.0 * preview_entries.size() + 16.0))
+	var init_pos := _layout_norm * vp if _layout_enabled else _default_box_pos()
+	preview.global_position = _clamp_layout_preview_pos(init_pos)
+
+	var bar := HBoxContainer.new()
+	bar.add_theme_constant_override("separation", 12)
+	bar.position = Vector2(vp.x / 2.0 - 290.0, vp.y - 82.0)
+	bar.size = Vector2(580.0, 50.0)
+	root.add_child(bar)
+
+	var bar_spacer_1 := Control.new()
+	bar_spacer_1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bar.add_child(bar_spacer_1)
+
+	var save_btn := Button.new()
+	save_btn.text = "保存位置"
+	save_btn.custom_minimum_size = Vector2(170, 46)
+	save_btn.focus_mode = Control.FOCUS_NONE
+	save_btn.add_theme_font_size_override("font_size", 20)
+	save_btn.pressed.connect(_on_layout_save_pressed)
+	bar.add_child(save_btn)
+
+	var default_btn := Button.new()
+	default_btn.text = "使用默认位置"
+	default_btn.custom_minimum_size = Vector2(210, 46)
+	default_btn.focus_mode = Control.FOCUS_NONE
+	default_btn.add_theme_font_size_override("font_size", 20)
+	default_btn.pressed.connect(_on_layout_reset_pressed)
+	bar.add_child(default_btn)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "取消"
+	cancel_btn.custom_minimum_size = Vector2(130, 46)
+	cancel_btn.focus_mode = Control.FOCUS_NONE
+	cancel_btn.add_theme_font_size_override("font_size", 20)
+	cancel_btn.pressed.connect(_close_layout_ui)
+	bar.add_child(cancel_btn)
+
+	var bar_spacer_2 := Control.new()
+	bar_spacer_2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bar.add_child(bar_spacer_2)
+
+
+func _close_layout_ui() -> void:
+	_layout_dragging = false
+	_layout_drag_touch = false
+	_layout_drag_index = -1
+	_layout_ui_open = false
+	if is_instance_valid(_layout_layer):
+		_layout_layer.queue_free()
+	_layout_layer = null
+	_layout_preview = null
+
+
+func _input(event: InputEvent) -> void:
+	if not _layout_ui_open or not is_instance_valid(_layout_preview):
+		return
+
+	# 触屏设备如果同时产生了“触摸 + 模拟鼠标”事件，拖拽以触摸事件为准。
+	if _layout_dragging and event is InputEventScreenTouch and event.pressed:
+		_layout_drag_touch = true
+		_layout_drag_index = event.index
+		get_viewport().set_input_as_handled()
+		return
+
+	if not _layout_dragging:
+		var pressed := false
+		var pos := Vector2.ZERO
+		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+			pressed = true
+			pos = event.position
+			_layout_drag_touch = false
+		elif event is InputEventScreenTouch and event.pressed:
+			pressed = true
+			pos = event.position
+			_layout_drag_touch = true
+			_layout_drag_index = event.index
+		if not pressed:
+			return
+		if _layout_preview.get_global_rect().has_point(pos):
+			_layout_dragging = true
+			_layout_drag_offset = pos - _layout_preview.global_position
+			get_viewport().set_input_as_handled()
+		return
+
+	var moved := false
+	var move_pos := Vector2.ZERO
+	if event is InputEventMouseMotion and not _layout_drag_touch:
+		moved = true
+		move_pos = event.position
+	elif event is InputEventScreenDrag and _layout_drag_touch and event.index == _layout_drag_index:
+		moved = true
+		move_pos = event.position
+
+	if moved:
+		_layout_preview.global_position = _clamp_layout_preview_pos(move_pos - _layout_drag_offset)
+		get_viewport().set_input_as_handled()
+
+	var released := false
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed and not _layout_drag_touch:
+		released = true
+	elif event is InputEventScreenTouch and not event.pressed and _layout_drag_touch and event.index == _layout_drag_index:
+		released = true
+
+	if released:
+		_layout_dragging = false
+		_layout_drag_touch = false
+		_layout_drag_index = -1
+		get_viewport().set_input_as_handled()
+
+
+func _on_layout_save_pressed() -> void:
+	if not is_instance_valid(_layout_preview):
+		return
+	var vp := _box_viewport_size()
+	if vp.x <= 0.0 or vp.y <= 0.0:
+		return
+	var pos := _layout_preview.global_position
+	_layout_norm = Vector2(
+		clampf(pos.x / vp.x, 0.0, 1.0),
+		clampf(pos.y / vp.y, 0.0, 1.0)
+	)
+	_layout_enabled = true
+	_write_state()
+	_enter_layout_runtime()
+	_close_layout_ui()
+
+
+func _on_layout_reset_pressed() -> void:
+	_layout_enabled = false
+	_layout_norm = Vector2.ZERO
+	_write_state()
+	_leave_layout_runtime()
+	_close_layout_ui()
+
+
+# ============================ 设置入口 ============================
+
+func _ensure_settings_button() -> void:
+	if is_instance_valid(_settings_btn):
+		return
+	if not is_instance_valid(GameCanvs):
+		return
+	var st = GameCanvs.setting
+	if st == null or not is_instance_valid(st):
+		return
+	var pages = st.get("setting_dic")
+	if not (pages is Dictionary) or not pages.has(SETTINGS_PAGE):
+		return
+	var page = pages[SETTINGS_PAGE]
+	if page == null or not is_instance_valid(page):
+		return
+
+	var b := Button.new()
+	b.name = "BQC_EditButton"
+	b.text = "自定义快捷发言"
+	b.custom_minimum_size = Vector2(0, 50)
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_size_override("font_size", 20)
+	b.pressed.connect(_open_ui)
+	page.add_child(b)
+	_settings_btn = b
+
+
+# ============================ 编辑界面 ============================
+
+func _ensure_ui() -> void:
+	if is_instance_valid(_layer):
+		return
+
+	_layer = CanvasLayer.new()
+	_layer.name = "BQC_EditorLayer"
+	_layer.layer = 100
+	get_tree().root.add_child(_layer)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.6)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	_layer.add_child(dim)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var center := CenterContainer.new()
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_layer.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(920, 600)
+	center.add_child(panel)
+
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.10, 0.11, 0.14, 0.98)
+	style.border_color = Color(1, 1, 1, 0.16)
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(12)
+	panel.add_theme_stylebox_override("panel", style)
+
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", 18)
+	margin.add_theme_constant_override("margin_right", 18)
+	margin.add_theme_constant_override("margin_top", 14)
+	margin.add_theme_constant_override("margin_bottom", 14)
+	panel.add_child(margin)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 10)
+	margin.add_child(vbox)
+
+	var title := Label.new()
+	title.text = "自定义快捷发言"
+	title.add_theme_font_size_override("font_size", 26)
+	vbox.add_child(title)
+
+	var hint := Label.new()
+	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字"
+	hint.add_theme_font_size_override("font_size", 16)
+	hint.modulate = Color(1, 1, 1, 0.6)
+	vbox.add_child(hint)
+
+	var options_row := HBoxContainer.new()
+	options_row.add_theme_constant_override("separation", 12)
+	vbox.add_child(options_row)
+
+	_shield_check = CheckBox.new()
+	_shield_check.text = "屏蔽快捷发言消息"
+	_shield_check.focus_mode = Control.FOCUS_NONE
+	_shield_check.add_theme_font_size_override("font_size", 18)
+	_shield_check.tooltip_text = "开启后，本地不再显示角色头顶的快捷发言气泡；按钮仍可发送，文字聊天不受影响。"
+	options_row.add_child(_shield_check)
+
+	var options_spacer := Control.new()
+	options_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	options_row.add_child(options_spacer)
+
+	_layout_btn = Button.new()
+	_layout_btn.text = "调整快捷发言位置"
+	_layout_btn.custom_minimum_size = Vector2(230, 40)
+	_layout_btn.focus_mode = Control.FOCUS_NONE
+	_layout_btn.add_theme_font_size_override("font_size", 18)
+	_layout_btn.pressed.connect(_open_layout_ui)
+	options_row.add_child(_layout_btn)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.custom_minimum_size = Vector2(0, 360)
+	vbox.add_child(scroll)
+
+	_rows_box = VBoxContainer.new()
+	_rows_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_rows_box.add_theme_constant_override("separation", 4)
+	scroll.add_child(_rows_box)
+
+	var bar := HBoxContainer.new()
+	bar.add_theme_constant_override("separation", 12)
+	vbox.add_child(bar)
+
+	_add_btn = Button.new()
+	_add_btn.text = "＋ 添加一条"
+	_add_btn.custom_minimum_size = Vector2(150, 46)
+	_add_btn.focus_mode = Control.FOCUS_NONE
+	_add_btn.add_theme_font_size_override("font_size", 20)
+	_add_btn.pressed.connect(_on_add_pressed)
+	bar.add_child(_add_btn)
+
+	var reset_btn := Button.new()
+	reset_btn.text = "恢复默认"
+	reset_btn.custom_minimum_size = Vector2(120, 46)
+	reset_btn.focus_mode = Control.FOCUS_NONE
+	reset_btn.add_theme_font_size_override("font_size", 20)
+	reset_btn.pressed.connect(_on_reset_pressed)
+	bar.add_child(reset_btn)
+
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bar.add_child(spacer)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "取消"
+	cancel_btn.custom_minimum_size = Vector2(100, 46)
+	cancel_btn.focus_mode = Control.FOCUS_NONE
+	cancel_btn.add_theme_font_size_override("font_size", 20)
+	cancel_btn.pressed.connect(_close_ui)
+	bar.add_child(cancel_btn)
+
+	var save_btn := Button.new()
+	save_btn.text = "保存"
+	save_btn.custom_minimum_size = Vector2(100, 46)
+	save_btn.focus_mode = Control.FOCUS_NONE
+	save_btn.add_theme_font_size_override("font_size", 20)
+	save_btn.pressed.connect(_on_save_pressed)
+	bar.add_child(save_btn)
+
+	_layer.visible = false
+
+
+func _open_ui() -> void:
+	_ensure_ui()
+	if not is_instance_valid(_layer):
+		return
+	_draft = _clone_entries(_entries)
+	_rebuild_rows()
+	if is_instance_valid(_shield_check):
+		_shield_check.button_pressed = _shield_messages
+	_layer.visible = true
+	_ui_open = true
+
+
+func _close_ui() -> void:
+	_hide_ui()
+	if is_instance_valid(_layer):
+		_layer.visible = false
+	_ui_open = false
+
+
+func _hide_ui() -> void:
+	if is_instance_valid(_rows_box):
+		for c in _rows_box.get_children():
+			_rows_box.remove_child(c)
+			c.queue_free()
+
+
+func _rebuild_rows() -> void:
+	if not is_instance_valid(_rows_box):
+		return
+	for c in _rows_box.get_children():
+		_rows_box.remove_child(c)
+		c.queue_free()
+	for i in range(_draft.size()):
+		_make_row(i)
+	if is_instance_valid(_add_btn):
+		_add_btn.disabled = _draft.size() >= MAX_SLOTS
+
+
+func _make_row(i: int) -> void:
+	var e: Dictionary = _draft[i]
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+
+	var num := Label.new()
+	num.text = str(i + 1)
+	num.custom_minimum_size = Vector2(24, 0)
+	num.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	num.add_theme_font_size_override("font_size", 20)
+	row.add_child(num)
+
+	var icon := LineEdit.new()
+	icon.text = str(e.get("icon", ""))
+	icon.placeholder_text = "表情"
+	icon.max_length = MAX_ICON_LEN
+	icon.custom_minimum_size = Vector2(76, ROW_HEIGHT)
+	icon.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	icon.add_theme_font_size_override("font_size", 24)
+	icon.text_changed.connect(_on_icon_changed.bind(i))
+	row.add_child(icon)
+
+	var msg := LineEdit.new()
+	msg.text = str(e.get("message", ""))
+	msg.placeholder_text = "发言内容"
+	msg.max_length = MAX_MESSAGE_LEN
+	msg.custom_minimum_size = Vector2(0, ROW_HEIGHT)
+	msg.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	msg.add_theme_font_size_override("font_size", 20)
+	msg.text_changed.connect(_on_message_changed.bind(i))
+	row.add_child(msg)
+
+	var col := ColorPickerButton.new()
+	col.color = e.get("color", Color(1, 1, 1))
+	col.custom_minimum_size = Vector2(64, ROW_HEIGHT)
+	col.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	col.edit_alpha = false
+	col.color_changed.connect(_on_color_changed.bind(i))
+	row.add_child(col)
+
+	var del := Button.new()
+	del.text = "×"
+	del.custom_minimum_size = Vector2(44, ROW_HEIGHT)
+	del.focus_mode = Control.FOCUS_NONE
+	del.add_theme_font_size_override("font_size", 22)
+	del.disabled = _draft.size() <= 1
+	del.pressed.connect(_on_delete_pressed.bind(i))
+	row.add_child(del)
+
+	_rows_box.add_child(row)
+
+
+func _on_icon_changed(text: String, i: int) -> void:
+	if i >= 0 and i < _draft.size():
+		_draft[i]["icon"] = text
+
+
+func _on_message_changed(text: String, i: int) -> void:
+	if i >= 0 and i < _draft.size():
+		_draft[i]["message"] = text
+
+
+func _on_color_changed(color: Color, i: int) -> void:
+	if i >= 0 and i < _draft.size():
+		_draft[i]["color"] = color
+
+
+func _on_delete_pressed(i: int) -> void:
+	if _draft.size() <= 1 or i < 0 or i >= _draft.size():
+		return
+	_draft.remove_at(i)
+	_rebuild_rows()
+
+
+func _on_add_pressed() -> void:
+	if _draft.size() >= MAX_SLOTS:
+		return
+	_draft.append({"icon": "💬", "message": "新消息", "color": Color(1, 1, 1)})
+	_rebuild_rows()
+
+
+func _on_reset_pressed() -> void:
+	_draft = _clone_entries(_defaults)
+	_rebuild_rows()
+
+
+func _on_save_pressed() -> void:
+	var cleaned: Array = []
+	for e in _draft:
+		var icon := str(e.get("icon", ""))
+		var msg := str(e.get("message", ""))
+		if msg.strip_edges() == "":
+			continue
+		if icon == "":
+			icon = msg.substr(0, 1)
+		if msg.length() > MAX_MESSAGE_LEN:
+			msg = msg.substr(0, MAX_MESSAGE_LEN)
+		cleaned.append({
+			"icon": icon,
+			"message": msg,
+			"color": e.get("color", Color(1, 1, 1)),
+		})
+		if cleaned.size() >= MAX_SLOTS:
+			break
+
+	if cleaned.is_empty():
+		cleaned = _clone_entries(_defaults)
+
+	_entries = cleaned
+	if is_instance_valid(_shield_check):
+		_shield_messages = _shield_check.button_pressed
+	_write_state()
+	_apply_entries()
+	_apply_shield(_shield_messages)
+	_close_ui()
