@@ -1,11 +1,12 @@
 extends Node
-## BetterQuickChat — 自定义快捷发言（0.70+）
+## BetterQuickChat 2.0 — 快捷发言自定义 + 纯弹幕显示（0.70+）
 ## 通过 ModLoader 的 aux_script 接口加载：apply(mod_root) 启用，reset() 停用。
 ##
 ## 做法：游戏里「快捷发言」那 5 个按钮就是普通节点，表情/内容/颜色都是可写属性。
 ## 本 mod 启动时读 user://BetterQuickChat.json，把自定义内容写进这些按钮；
 ## 不够就追加新按钮（最多 9 个，对应数字键 1-9），多了就隐藏。
-## 另外可以隐藏本地快捷发言气泡，并拖动整列快捷发言的位置（会保存到配置文件）。
+## 2.0：快捷发言只以 B 站式弹幕显示（玩家名：内容，从屏幕上方飘过，渐入渐出，大字体），
+## 不再显示角色头顶气泡；仍可改快捷发言内容/颜色/表情/9 条；可屏蔽非原版快捷发言。
 
 const MOD_TAG := "[QuickChat]"
 const CONFIG_PATH := "user://BetterQuickChat.json"
@@ -16,6 +17,14 @@ const MAX_ICON_LEN := 6
 const MAX_MESSAGE_LEN := 5
 const ROW_HEIGHT := 42.0
 const DEFAULT_BOX_POS := Vector2(330, 36)
+const ORIGINAL_QUICK_MESSAGES := ["我的", "好球", "进攻", "我来", "OK"]
+const DANMAKU_FONT_SIZE := 46
+const DANMAKU_OUTLINE_SIZE := 8
+const DANMAKU_LANES := 4
+const DANMAKU_LANE_TOP := 72.0
+const DANMAKU_LANE_HEIGHT := 62.0
+const DANMAKU_SPEED := 300.0
+const DANMAKU_MAX_ACTIVE := 24
 
 var _entries: Array = []
 var _draft: Array = []
@@ -42,6 +51,14 @@ var _booted := false
 var _shield_messages := false
 var _layout_enabled := false
 var _layout_norm := Vector2.ZERO
+var _filter_non_original := false
+
+var _filter_check: CheckBox
+var _danmaku_layer: CanvasLayer
+var _danmaku_root: Control
+var _danmaku_hooked: Dictionary = {}
+var _danmaku_lane_until: Array = []
+var _danmaku_active: Array = []
 
 var _chat_panel: Window
 var _layout_layer: CanvasLayer
@@ -76,15 +93,14 @@ func _init_mod() -> void:
 	_load_options()
 	_apply_entries()
 	_ensure_settings_button()
-	if _shield_messages:
-		_apply_shield(true)
-	if _layout_enabled:
-		_enter_layout_runtime()
+	_apply_shield(true)
+	_hook_danmaku_players()
 
 
 func reset() -> void:
 	_booted = false
 	set_process(false)
+	_clear_danmaku()
 	_close_layout_ui()
 	_apply_shield(false)
 	if is_instance_valid(_chat_panel):
@@ -139,6 +155,8 @@ func reset() -> void:
 	_orig_restore.clear()
 	_shield_check = null
 	_layout_btn = null
+	_filter_check = null
+	_filter_non_original = false
 
 
 func _process(_delta: float) -> void:
@@ -152,12 +170,10 @@ func _process(_delta: float) -> void:
 	# 设置面板可能晚于 mod 初始化，保险起见持续检查
 	if not is_instance_valid(_settings_btn):
 		_ensure_settings_button()
-	if _layout_enabled:
-		if is_instance_valid(_chat_panel) and _chat_panel.is_processing():
-			_chat_panel.set_process(false)
-		_apply_layout_position()
-	if _shield_messages:
-		_apply_shield(true)
+	# 2.0 纯弹幕：始终隐藏角色头顶的原生气泡；弹幕由本 mod 自己绘制
+	_apply_shield(true)
+	_ensure_danmaku_layer()
+	_hook_danmaku_players()
 
 
 # ============================ 快捷发言容器 ============================
@@ -318,6 +334,7 @@ func _load_options() -> void:
 	_shield_messages = false
 	_layout_enabled = false
 	_layout_norm = Vector2.ZERO
+	_filter_non_original = false
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -329,14 +346,8 @@ func _load_options() -> void:
 	if not (data is Dictionary):
 		return
 
-	_shield_messages = bool(data.get("shield_messages", false))
-
-	var layout = data.get("layout", {})
-	if layout is Dictionary and bool(layout.get("enabled", false)):
-		var x := float(layout.get("x", 0.0))
-		var y := float(layout.get("y", 0.0))
-		_layout_norm = Vector2(clampf(x, 0.0, 1.0), clampf(y, 0.0, 1.0))
-		_layout_enabled = true
+	# 2.0：只读弹幕过滤开关；旧的 shield_messages / layout 配置不再使用
+	_filter_non_original = bool(data.get("filter_non_original", false))
 
 
 func _write_state() -> void:
@@ -353,12 +364,7 @@ func _write_state() -> void:
 		return
 	f.store_string(JSON.stringify({
 		"slots": slots,
-		"shield_messages": _shield_messages,
-		"layout": {
-			"enabled": _layout_enabled,
-			"x": _layout_norm.x,
-			"y": _layout_norm.y,
-		},
+		"filter_non_original": _filter_non_original,
 	}, "\t"))
 	f.close()
 
@@ -746,7 +752,7 @@ func _ensure_ui() -> void:
 	vbox.add_child(title)
 
 	var hint := Label.new()
-	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字"
+	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字 · 弹幕显示「玩家名：内容」"
 	hint.add_theme_font_size_override("font_size", 16)
 	hint.modulate = Color(1, 1, 1, 0.6)
 	vbox.add_child(hint)
@@ -755,24 +761,12 @@ func _ensure_ui() -> void:
 	options_row.add_theme_constant_override("separation", 12)
 	vbox.add_child(options_row)
 
-	_shield_check = CheckBox.new()
-	_shield_check.text = "屏蔽快捷发言消息"
-	_shield_check.focus_mode = Control.FOCUS_NONE
-	_shield_check.add_theme_font_size_override("font_size", 18)
-	_shield_check.tooltip_text = "开启后，本地不再显示角色头顶的快捷发言气泡；按钮仍可发送，文字聊天不受影响。"
-	options_row.add_child(_shield_check)
-
-	var options_spacer := Control.new()
-	options_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	options_row.add_child(options_spacer)
-
-	_layout_btn = Button.new()
-	_layout_btn.text = "调整快捷发言位置"
-	_layout_btn.custom_minimum_size = Vector2(230, 40)
-	_layout_btn.focus_mode = Control.FOCUS_NONE
-	_layout_btn.add_theme_font_size_override("font_size", 18)
-	_layout_btn.pressed.connect(_open_layout_ui)
-	options_row.add_child(_layout_btn)
+	_filter_check = CheckBox.new()
+	_filter_check.text = "屏蔽非原版快捷发言"
+	_filter_check.focus_mode = Control.FOCUS_NONE
+	_filter_check.add_theme_font_size_override("font_size", 18)
+	_filter_check.tooltip_text = "开启后只显示原版 5 句快捷发言（我的 / 好球 / 进攻 / 我来 / OK）；其他玩家用 mod 改过的内容不显示。自己的自定义内容也会被过滤，想看到就关掉。"
+	options_row.add_child(_filter_check)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -834,8 +828,8 @@ func _open_ui() -> void:
 		return
 	_draft = _clone_entries(_entries)
 	_rebuild_rows()
-	if is_instance_valid(_shield_check):
-		_shield_check.button_pressed = _shield_messages
+	if is_instance_valid(_filter_check):
+		_filter_check.button_pressed = _filter_non_original
 	_layer.visible = true
 	_ui_open = true
 
@@ -976,9 +970,195 @@ func _on_save_pressed() -> void:
 		cleaned = _clone_entries(_defaults)
 
 	_entries = cleaned
-	if is_instance_valid(_shield_check):
-		_shield_messages = _shield_check.button_pressed
+	if is_instance_valid(_filter_check):
+		_filter_non_original = _filter_check.button_pressed
 	_write_state()
 	_apply_entries()
-	_apply_shield(_shield_messages)
+	_apply_shield(true)
 	_close_ui()
+
+
+# ============================ 弹幕 ============================
+
+func _ensure_danmaku_layer() -> bool:
+	if is_instance_valid(_danmaku_layer) and is_instance_valid(_danmaku_root):
+		return true
+	if not is_inside_tree():
+		return false
+	_danmaku_layer = CanvasLayer.new()
+	_danmaku_layer.name = "BQC_DanmakuLayer"
+	_danmaku_layer.layer = 80
+	get_tree().root.add_child(_danmaku_layer)
+	_danmaku_root = Control.new()
+	_danmaku_root.name = "DanmakuRoot"
+	_danmaku_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_danmaku_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_danmaku_layer.add_child(_danmaku_root)
+	return true
+
+
+func _hook_danmaku_players() -> void:
+	if not is_instance_valid(Game):
+		return
+	var players = Game.get("players")
+	if not (players is Array):
+		return
+	for id in _danmaku_hooked.keys():
+		var old = _danmaku_hooked[id]
+		var old_pm = old.get("pm")
+		if old_pm == null or not is_instance_valid(old_pm):
+			_danmaku_hooked.erase(id)
+	for p in players:
+		if p == null or not is_instance_valid(p):
+			continue
+		var pm = p.get("player_message")
+		if pm == null or not is_instance_valid(pm):
+			continue
+		var id: int = pm.get_instance_id()
+		if _danmaku_hooked.has(id):
+			continue
+		if not pm.has_signal("on_message_change"):
+			continue
+		var cb: Callable = _on_danmaku_message.bind(p)
+		pm.on_message_change.connect(cb)
+		_danmaku_hooked[id] = {"pm": pm, "cb": cb, "player": p}
+
+
+func _on_danmaku_message(player) -> void:
+	if not _booted:
+		return
+	if player == null or not is_instance_valid(player):
+		return
+	var pm = player.get("player_message")
+	if pm == null or not is_instance_valid(pm):
+		return
+	var msg: String = str(pm.get("message")).strip_edges()
+	if msg == "":
+		return
+	if _filter_non_original and not _is_original_quick_message(msg):
+		return
+	var col = pm.get("color")
+	if not (col is Color):
+		col = Color.WHITE
+	_spawn_danmaku(player, msg, col)
+
+
+func _is_original_quick_message(msg: String) -> bool:
+	var s: String = msg.strip_edges()
+	for m in ORIGINAL_QUICK_MESSAGES:
+		if s == str(m):
+			return true
+	return false
+
+
+func _player_display_name(player) -> String:
+	var gname: String = ""
+	if is_instance_valid(Game):
+		gname = str(Game.get("player_name")).strip_edges()
+	var is_local: bool = false
+	var local_raw = player.get("is_local")
+	if local_raw != null:
+		is_local = bool(local_raw)
+	if is_local and gname != "":
+		return gname
+	var nt_raw = player.get("name_text")
+	if nt_raw != null:
+		var nt: String = str(nt_raw).strip_edges()
+		if nt != "":
+			return nt
+	if gname != "":
+		return gname
+	return "玩家"
+
+
+func _spawn_danmaku(player, msg: String, color: Color) -> void:
+	if _danmaku_active.size() >= DANMAKU_MAX_ACTIVE:
+		return
+	if not _ensure_danmaku_layer():
+		return
+	var vp: Vector2 = get_viewport().get_visible_rect().size
+	var row := HBoxContainer.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_theme_constant_override("separation", 0)
+	row.modulate = Color(1, 1, 1, 0)
+	var name_label := _make_danmaku_label(_player_display_name(player) + "：", Color.WHITE)
+	var body_label := _make_danmaku_label(msg, _readable_color(color))
+	row.add_child(name_label)
+	row.add_child(body_label)
+	_danmaku_root.add_child(row)
+	var ms: Vector2 = row.get_combined_minimum_size()
+	row.size = ms
+	var w: float = maxf(ms.x, 80.0)
+	var lane: int = _pick_danmaku_lane()
+	var y: float = DANMAKU_LANE_TOP + float(lane) * DANMAKU_LANE_HEIGHT
+	var start_x: float = vp.x + 24.0
+	var end_x: float = -w - 24.0
+	row.position = Vector2(start_x, y)
+	var travel: float = maxf(2.4, (start_x - end_x) / DANMAKU_SPEED)
+	_danmaku_active.append(row)
+	var tw := row.create_tween()
+	tw.set_ignore_time_scale()
+	tw.tween_property(row, "modulate:a", 1.0, 0.22)
+	tw.tween_property(row, "position:x", end_x, travel)
+	tw.tween_property(row, "modulate:a", 0.0, 0.45)
+	tw.tween_callback(_on_danmaku_done.bind(row))
+
+
+func _make_danmaku_label(text: String, color: Color) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	l.add_theme_font_size_override("font_size", DANMAKU_FONT_SIZE)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.95))
+	l.add_theme_constant_override("outline_size", DANMAKU_OUTLINE_SIZE)
+	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	return l
+
+
+func _readable_color(c: Color) -> Color:
+	var col: Color = c
+	col.a = 1.0
+	if col.v < 0.38:
+		col = col.lightened(0.45)
+	return col
+
+
+func _pick_danmaku_lane() -> int:
+	while _danmaku_lane_until.size() < DANMAKU_LANES:
+		_danmaku_lane_until.append(0.0)
+	var now: float = float(Time.get_ticks_msec()) / 1000.0
+	var best: int = 0
+	var best_until: float = INF
+	for i in range(DANMAKU_LANES):
+		var t: float = float(_danmaku_lane_until[i])
+		if t < best_until:
+			best_until = t
+			best = i
+	_danmaku_lane_until[best] = now + 0.85
+	return best
+
+
+func _on_danmaku_done(node) -> void:
+	_danmaku_active.erase(node)
+	if is_instance_valid(node):
+		node.queue_free()
+
+
+func _clear_danmaku() -> void:
+	for id in _danmaku_hooked.keys():
+		var d = _danmaku_hooked[id]
+		var pm = d.get("pm")
+		var cb = d.get("cb")
+		if pm != null and is_instance_valid(pm) and cb is Callable and pm.on_message_change.is_connected(cb):
+			pm.on_message_change.disconnect(cb)
+	_danmaku_hooked.clear()
+	for n in _danmaku_active:
+		if n != null and is_instance_valid(n):
+			n.queue_free()
+	_danmaku_active.clear()
+	_danmaku_lane_until.clear()
+	if is_instance_valid(_danmaku_layer):
+		_danmaku_layer.queue_free()
+	_danmaku_layer = null
+	_danmaku_root = null
