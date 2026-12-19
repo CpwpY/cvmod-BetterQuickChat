@@ -24,7 +24,7 @@ const DANMAKU_LANES := 5
 const DANMAKU_LANE_TOP := 62.0
 const DANMAKU_LANE_HEIGHT := 40.0
 const DANMAKU_SPEED := 280.0
-const DANMAKU_ALPHA := 0.65
+const DANMAKU_ALPHA := 0.35
 const DANMAKU_MAX_ACTIVE := 24
 
 var _entries: Array = []
