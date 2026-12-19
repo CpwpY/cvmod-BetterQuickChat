@@ -18,12 +18,13 @@ const MAX_MESSAGE_LEN := 5
 const ROW_HEIGHT := 42.0
 const DEFAULT_BOX_POS := Vector2(330, 36)
 const ORIGINAL_QUICK_MESSAGES := ["我的", "好球", "进攻", "我来", "OK"]
-const DANMAKU_FONT_SIZE := 46
-const DANMAKU_OUTLINE_SIZE := 8
-const DANMAKU_LANES := 4
-const DANMAKU_LANE_TOP := 72.0
-const DANMAKU_LANE_HEIGHT := 62.0
-const DANMAKU_SPEED := 300.0
+const DANMAKU_FONT_SIZE := 26
+const DANMAKU_OUTLINE_SIZE := 5
+const DANMAKU_LANES := 5
+const DANMAKU_LANE_TOP := 62.0
+const DANMAKU_LANE_HEIGHT := 40.0
+const DANMAKU_SPEED := 280.0
+const DANMAKU_ALPHA := 0.65
 const DANMAKU_MAX_ACTIVE := 24
 
 var _entries: Array = []
@@ -59,6 +60,7 @@ var _danmaku_root: Control
 var _danmaku_hooked: Dictionary = {}
 var _danmaku_lane_until: Array = []
 var _danmaku_active: Array = []
+var _danmaku_by_key: Dictionary = {}
 
 var _chat_panel: Window
 var _layout_layer: CanvasLayer
@@ -1072,6 +1074,13 @@ func _player_display_name(player) -> String:
 
 
 func _spawn_danmaku(player, msg: String, color: Color) -> void:
+	var pid: int = 0
+	if player is Node:
+		pid = player.get_instance_id()
+	var key: String = "%d|%s" % [pid, msg]
+	# 同一个玩家短时间内重复发同一条：前一条立即消失，再显示新的，防止刷屏
+	if _danmaku_by_key.has(key):
+		_remove_danmaku_entry(_danmaku_by_key[key])
 	if _danmaku_active.size() >= DANMAKU_MAX_ACTIVE:
 		return
 	if not _ensure_danmaku_layer():
@@ -1095,13 +1104,15 @@ func _spawn_danmaku(player, msg: String, color: Color) -> void:
 	var end_x: float = -w - 24.0
 	row.position = Vector2(start_x, y)
 	var travel: float = maxf(2.4, (start_x - end_x) / DANMAKU_SPEED)
-	_danmaku_active.append(row)
 	var tw := row.create_tween()
 	tw.set_ignore_time_scale()
-	tw.tween_property(row, "modulate:a", 1.0, 0.22)
+	tw.tween_property(row, "modulate:a", DANMAKU_ALPHA, 0.22)
 	tw.tween_property(row, "position:x", end_x, travel)
 	tw.tween_property(row, "modulate:a", 0.0, 0.45)
-	tw.tween_callback(_on_danmaku_done.bind(row))
+	var entry: Dictionary = {"node": row, "key": key, "tween": tw}
+	_danmaku_active.append(entry)
+	_danmaku_by_key[key] = entry
+	tw.tween_callback(_on_danmaku_done.bind(entry))
 
 
 func _make_danmaku_label(text: String, color: Color) -> Label:
@@ -1139,9 +1150,22 @@ func _pick_danmaku_lane() -> int:
 	return best
 
 
-func _on_danmaku_done(node) -> void:
-	_danmaku_active.erase(node)
-	if is_instance_valid(node):
+func _on_danmaku_done(entry) -> void:
+	_remove_danmaku_entry(entry)
+
+
+func _remove_danmaku_entry(entry) -> void:
+	if entry == null:
+		return
+	var key: String = str(entry.get("key", ""))
+	var tw = entry.get("tween")
+	if tw != null and tw.is_valid():
+		tw.kill()
+	_danmaku_active.erase(entry)
+	if _danmaku_by_key.get(key) == entry:
+		_danmaku_by_key.erase(key)
+	var node = entry.get("node")
+	if node != null and is_instance_valid(node):
 		node.queue_free()
 
 
@@ -1153,10 +1177,10 @@ func _clear_danmaku() -> void:
 		if pm != null and is_instance_valid(pm) and cb is Callable and pm.on_message_change.is_connected(cb):
 			pm.on_message_change.disconnect(cb)
 	_danmaku_hooked.clear()
-	for n in _danmaku_active:
-		if n != null and is_instance_valid(n):
-			n.queue_free()
+	for e in _danmaku_active.duplicate():
+		_remove_danmaku_entry(e)
 	_danmaku_active.clear()
+	_danmaku_by_key.clear()
 	_danmaku_lane_until.clear()
 	if is_instance_valid(_danmaku_layer):
 		_danmaku_layer.queue_free()
