@@ -18,6 +18,8 @@ const MAX_MESSAGE_LEN := 5
 const ROW_HEIGHT := 42.0
 const DEFAULT_BOX_POS := Vector2(330, 36)
 const ORIGINAL_QUICK_MESSAGES := ["我的", "好球", "进攻", "我来", "OK"]
+const MODE_BUBBLE := "bubble"
+const MODE_DANMAKU := "danmaku"
 const DANMAKU_FONT_SIZE := 26
 const DANMAKU_OUTLINE_SIZE := 5
 const DANMAKU_LANES := 5
@@ -53,8 +55,11 @@ var _shield_messages := false
 var _layout_enabled := false
 var _layout_norm := Vector2.ZERO
 var _filter_non_original := false
+var _mode := MODE_BUBBLE
+var _draft_mode := MODE_BUBBLE
 
 var _filter_check: CheckBox
+var _mode_btn: Button
 var _danmaku_layer: CanvasLayer
 var _danmaku_root: Control
 var _danmaku_hooked: Dictionary = {}
@@ -95,8 +100,7 @@ func _init_mod() -> void:
 	_load_options()
 	_apply_entries()
 	_ensure_settings_button()
-	_apply_shield(true)
-	_hook_danmaku_players()
+	_apply_mode()
 
 
 func reset() -> void:
@@ -158,7 +162,10 @@ func reset() -> void:
 	_shield_check = null
 	_layout_btn = null
 	_filter_check = null
+	_mode_btn = null
 	_filter_non_original = false
+	_mode = MODE_BUBBLE
+	_draft_mode = MODE_BUBBLE
 
 
 func _process(_delta: float) -> void:
@@ -172,10 +179,10 @@ func _process(_delta: float) -> void:
 	# 设置面板可能晚于 mod 初始化，保险起见持续检查
 	if not is_instance_valid(_settings_btn):
 		_ensure_settings_button()
-	# 2.0 纯弹幕：始终隐藏角色头顶的原生气泡；弹幕由本 mod 自己绘制
-	_apply_shield(true)
-	_ensure_danmaku_layer()
-	_hook_danmaku_players()
+	if _mode == MODE_DANMAKU:
+		_apply_shield(true)
+		_ensure_danmaku_layer()
+		_hook_danmaku_players()
 
 
 # ============================ 快捷发言容器 ============================
@@ -337,6 +344,7 @@ func _load_options() -> void:
 	_layout_enabled = false
 	_layout_norm = Vector2.ZERO
 	_filter_non_original = false
+	_mode = MODE_BUBBLE
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -350,6 +358,9 @@ func _load_options() -> void:
 
 	# 2.0：只读弹幕过滤开关；旧的 shield_messages / layout 配置不再使用
 	_filter_non_original = bool(data.get("filter_non_original", false))
+	_mode = str(data.get("mode", MODE_BUBBLE))
+	if _mode != MODE_BUBBLE and _mode != MODE_DANMAKU:
+		_mode = MODE_BUBBLE
 
 
 func _write_state() -> void:
@@ -367,6 +378,7 @@ func _write_state() -> void:
 	f.store_string(JSON.stringify({
 		"slots": slots,
 		"filter_non_original": _filter_non_original,
+		"mode": _mode,
 	}, "\t"))
 	f.close()
 
@@ -754,7 +766,7 @@ func _ensure_ui() -> void:
 	vbox.add_child(title)
 
 	var hint := Label.new()
-	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字 · 弹幕显示「玩家名：内容」"
+	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字 · 气泡/弹幕模式可切换，默认气泡"
 	hint.add_theme_font_size_override("font_size", 16)
 	hint.modulate = Color(1, 1, 1, 0.6)
 	vbox.add_child(hint)
@@ -762,6 +774,13 @@ func _ensure_ui() -> void:
 	var options_row := HBoxContainer.new()
 	options_row.add_theme_constant_override("separation", 12)
 	vbox.add_child(options_row)
+
+	_mode_btn = Button.new()
+	_mode_btn.focus_mode = Control.FOCUS_NONE
+	_mode_btn.custom_minimum_size = Vector2(170, 40)
+	_mode_btn.add_theme_font_size_override("font_size", 18)
+	_mode_btn.pressed.connect(_on_mode_btn_pressed)
+	options_row.add_child(_mode_btn)
 
 	_filter_check = CheckBox.new()
 	_filter_check.text = "屏蔽非原版快捷发言"
@@ -829,9 +848,11 @@ func _open_ui() -> void:
 	if not is_instance_valid(_layer):
 		return
 	_draft = _clone_entries(_entries)
+	_draft_mode = _mode
 	_rebuild_rows()
 	if is_instance_valid(_filter_check):
 		_filter_check.button_pressed = _filter_non_original
+	_update_mode_btn_text()
 	_layer.visible = true
 	_ui_open = true
 
@@ -974,13 +995,40 @@ func _on_save_pressed() -> void:
 	_entries = cleaned
 	if is_instance_valid(_filter_check):
 		_filter_non_original = _filter_check.button_pressed
+	_mode = _draft_mode
 	_write_state()
 	_apply_entries()
-	_apply_shield(true)
+	_apply_mode()
 	_close_ui()
 
 
 # ============================ 弹幕 ============================
+
+func _apply_mode() -> void:
+	if _mode == MODE_DANMAKU:
+		_apply_shield(true)
+		_ensure_danmaku_layer()
+		_hook_danmaku_players()
+	else:
+		_clear_danmaku()
+		_apply_shield(false)
+
+
+func _on_mode_btn_pressed() -> void:
+	_draft_mode = MODE_DANMAKU if _draft_mode == MODE_BUBBLE else MODE_BUBBLE
+	_update_mode_btn_text()
+
+
+func _update_mode_btn_text() -> void:
+	if not is_instance_valid(_mode_btn):
+		return
+	if _draft_mode == MODE_DANMAKU:
+		_mode_btn.text = "模式：弹幕"
+		_mode_btn.tooltip_text = "当前：弹幕模式（隐藏头顶气泡，玩家名：内容从上方飘过）；点击切换成气泡"
+	else:
+		_mode_btn.text = "模式：气泡"
+		_mode_btn.tooltip_text = "当前：气泡模式（游戏原版头顶气泡）；点击切换成弹幕"
+
 
 func _ensure_danmaku_layer() -> bool:
 	if is_instance_valid(_danmaku_layer) and is_instance_valid(_danmaku_root):
@@ -1028,6 +1076,8 @@ func _hook_danmaku_players() -> void:
 
 func _on_danmaku_message(player) -> void:
 	if not _booted:
+		return
+	if _mode != MODE_DANMAKU:
 		return
 	if player == null or not is_instance_valid(player):
 		return
