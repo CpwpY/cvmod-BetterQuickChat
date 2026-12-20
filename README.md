@@ -37,6 +37,14 @@
 - 弹幕只看**快捷发言**；聊天框的**文字消息**不飘（文字聊天请用 BetterChat，它另有聊天弹幕开关）。
 - 本 mod 不改游戏本体、不改网络协议、不改快捷发言发送/同步；只改本地显示。
 
+## 2.1.1 修复：弹幕模式重启后快捷发言不显示
+
+- 现象：之前把模式切到「弹幕」后，重启游戏，进入对局按快捷发言什么都不显示（气泡被隐藏、弹幕也不出现）；切回气泡模式或重新切换一次又可能正常。看起来像和 BetterChat 冲突，实际不是。
+- 原因：弹幕模式是**持久化**的；重启后 mod 初始化时 `_apply_mode()` 就会尝试创建 `BQC_DanmakuLayer`，但此时游戏根节点正在 setup children，`get_tree().root.add_child(layer)` 被拒绝（`Parent node is busy setting up children`）；旧代码仍把图层当成已创建并返回 true，`_spawn_danmaku` 把弹幕加到没入树的图层里 → 屏幕上没有；同时 `_apply_shield(true)` 又把原版气泡隐藏了 → 快捷发言完全不可见。
+- 修复：`_ensure_danmaku_layer()` 改为 `add_child.call_deferred(layer)` 延后一帧入树，并记录 `_danmaku_layer_pending`；`_process` 在弹幕模式下每帧重试，直到图层真正 `is_inside_tree()` 才认为创建成功；入树失败/未入树会清掉重建；`reset()` 释放图层。
+- 验证：BQC 2.1.1 弹幕模式 + BetterChat 1.1（两者弹幕都开）启动后按快捷发言：`BQC_DanmakuLayer` 存在且生成 1 条弹幕、原生气泡隐藏；聊天消息走 BetterChat 弹幕正常；无 `Parent node is busy` 报错。气泡模式 + BetterChat 仍正常显示原生气泡。
+- 注意：BetterChat 只改聊天区字体/聊天消息弹幕，不碰快捷发言气泡和 `on_message_change`，**两者不冲突**；如果玩的是旧版 BQC 1.2.0（没有弹幕模式、也没有这个修复），请更新到 2.1.1。
+
 ## 注意
 
 - 只能在 **0.70 及以上** 的游戏里用。
@@ -54,4 +62,4 @@
 | 作品名 | 快捷发言自定义（BetterQuickChat） |
 | 作者 | CPY |
 | 适配 | Steam 0.70.3；0.70.4 仅静态检查 |
-| 版本 | BetterQuickChat / 2.1.0（2026-12-20） |
+| 版本 | BetterQuickChat / 2.1.1（2026-12-20） |
