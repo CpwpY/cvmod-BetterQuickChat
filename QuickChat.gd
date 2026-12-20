@@ -57,6 +57,10 @@ var _layout_norm := Vector2.ZERO
 var _filter_non_original := false
 var _mode := MODE_BUBBLE
 var _draft_mode := MODE_BUBBLE
+var _danmaku_alpha := 0.10
+var _draft_alpha := 0.10
+var _alpha_slider: HSlider
+var _alpha_label: Label
 
 var _filter_check: CheckBox
 var _mode_btn: Button
@@ -169,9 +173,13 @@ func reset() -> void:
 	_layout_btn = null
 	_filter_check = null
 	_mode_btn = null
+	_alpha_slider = null
+	_alpha_label = null
 	_filter_non_original = false
 	_mode = MODE_BUBBLE
 	_draft_mode = MODE_BUBBLE
+	_danmaku_alpha = 0.10
+	_draft_alpha = 0.10
 
 
 func _process(_delta: float) -> void:
@@ -351,6 +359,7 @@ func _load_options() -> void:
 	_layout_norm = Vector2.ZERO
 	_filter_non_original = false
 	_mode = MODE_BUBBLE
+	_danmaku_alpha = 0.10
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -367,6 +376,7 @@ func _load_options() -> void:
 	_mode = str(data.get("mode", MODE_BUBBLE))
 	if _mode != MODE_BUBBLE and _mode != MODE_DANMAKU:
 		_mode = MODE_BUBBLE
+	_danmaku_alpha = clampf(float(data.get("alpha", 0.10)), 0.05, 1.0)
 
 
 func _write_state() -> void:
@@ -385,6 +395,7 @@ func _write_state() -> void:
 		"slots": slots,
 		"filter_non_original": _filter_non_original,
 		"mode": _mode,
+		"alpha": _danmaku_alpha,
 	}, "\t"))
 	f.close()
 
@@ -795,10 +806,34 @@ func _ensure_ui() -> void:
 	_filter_check.tooltip_text = "开启后只显示原版 5 句快捷发言（我的 / 好球 / 进攻 / 我来 / OK）；其他玩家用 mod 改过的内容不显示。自己的自定义内容也会被过滤，想看到就关掉。"
 	options_row.add_child(_filter_check)
 
+	var alpha_row := HBoxContainer.new()
+	alpha_row.add_theme_constant_override("separation", 10)
+	vbox.add_child(alpha_row)
+	_alpha_label = Label.new()
+	_alpha_label.add_theme_font_size_override("font_size", 17)
+	_alpha_label.custom_minimum_size = Vector2(230, 0)
+	alpha_row.add_child(_alpha_label)
+	_alpha_slider = HSlider.new()
+	_alpha_slider.min_value = 0.05
+	_alpha_slider.max_value = 1.0
+	_alpha_slider.step = 0.05
+	_alpha_slider.value = _danmaku_alpha
+	_alpha_slider.focus_mode = Control.FOCUS_NONE
+	_alpha_slider.custom_minimum_size = Vector2(300, 32)
+	_alpha_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_alpha_slider.value_changed.connect(_on_alpha_changed)
+	alpha_row.add_child(_alpha_slider)
+	var alpha_hint := Label.new()
+	alpha_hint.text = "0.05 最淡 ~ 1.00 完全不透明（默认 0.10）"
+	alpha_hint.add_theme_font_size_override("font_size", 14)
+	alpha_hint.modulate = Color(1, 1, 1, 0.6)
+	alpha_row.add_child(alpha_hint)
+	_on_alpha_changed(_danmaku_alpha)
+
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.custom_minimum_size = Vector2(0, 360)
+	scroll.custom_minimum_size = Vector2(0, 320)
 	vbox.add_child(scroll)
 
 	_rows_box = VBoxContainer.new()
@@ -855,9 +890,13 @@ func _open_ui() -> void:
 		return
 	_draft = _clone_entries(_entries)
 	_draft_mode = _mode
+	_draft_alpha = _danmaku_alpha
 	_rebuild_rows()
 	if is_instance_valid(_filter_check):
 		_filter_check.button_pressed = _filter_non_original
+	if is_instance_valid(_alpha_slider):
+		_alpha_slider.set_value_no_signal(_draft_alpha)
+	_on_alpha_changed(_draft_alpha)
 	_update_mode_btn_text()
 	_layer.visible = true
 	_ui_open = true
@@ -973,7 +1012,17 @@ func _on_add_pressed() -> void:
 
 func _on_reset_pressed() -> void:
 	_draft = _clone_entries(_defaults)
+	_draft_alpha = DANMAKU_ALPHA
+	if is_instance_valid(_alpha_slider):
+		_alpha_slider.set_value_no_signal(_draft_alpha)
+	_on_alpha_changed(_draft_alpha)
 	_rebuild_rows()
+
+
+func _on_alpha_changed(v: float) -> void:
+	_draft_alpha = clampf(v, 0.05, 1.0)
+	if is_instance_valid(_alpha_label):
+		_alpha_label.text = "弹幕不透明度：%.2f" % _draft_alpha
 
 
 func _on_save_pressed() -> void:
@@ -1002,6 +1051,7 @@ func _on_save_pressed() -> void:
 	if is_instance_valid(_filter_check):
 		_filter_non_original = _filter_check.button_pressed
 	_mode = _draft_mode
+	_danmaku_alpha = clampf(_draft_alpha, 0.05, 1.0)
 	_write_state()
 	_apply_entries()
 	_apply_mode()
@@ -1179,7 +1229,7 @@ func _spawn_danmaku(player, msg: String, color: Color) -> void:
 	var travel: float = maxf(2.4, (start_x - end_x) / DANMAKU_SPEED)
 	var tw := row.create_tween()
 	tw.set_ignore_time_scale()
-	tw.tween_property(row, "modulate:a", DANMAKU_ALPHA, 0.22)
+	tw.tween_property(row, "modulate:a", _danmaku_alpha, 0.22)
 	tw.tween_property(row, "position:x", end_x, travel)
 	tw.tween_property(row, "modulate:a", 0.0, 0.45)
 	var entry: Dictionary = {"node": row, "key": key, "tween": tw}
