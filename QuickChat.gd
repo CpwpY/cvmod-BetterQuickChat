@@ -62,6 +62,7 @@ var _filter_check: CheckBox
 var _mode_btn: Button
 var _danmaku_layer: CanvasLayer
 var _danmaku_root: Control
+var _danmaku_layer_pending := false
 var _danmaku_hooked: Dictionary = {}
 var _danmaku_lane_until: Array = []
 var _danmaku_active: Array = []
@@ -107,6 +108,11 @@ func reset() -> void:
 	_booted = false
 	set_process(false)
 	_clear_danmaku()
+	_danmaku_layer_pending = false
+	if is_instance_valid(_danmaku_layer):
+		_danmaku_layer.queue_free()
+	_danmaku_layer = null
+	_danmaku_root = null
 	_close_layout_ui()
 	_apply_shield(false)
 	if is_instance_valid(_chat_panel):
@@ -1032,19 +1038,36 @@ func _update_mode_btn_text() -> void:
 
 func _ensure_danmaku_layer() -> bool:
 	if is_instance_valid(_danmaku_layer) and is_instance_valid(_danmaku_root):
-		return true
+		if _danmaku_layer.is_inside_tree():
+			_danmaku_layer_pending = false
+			return true
+		if _danmaku_layer_pending:
+			return false
+		# 之前入树失败/未入树：清掉重建
+		var old_layer = _danmaku_layer
+		_danmaku_layer = null
+		_danmaku_root = null
+		if is_instance_valid(old_layer):
+			old_layer.queue_free()
 	if not is_inside_tree():
 		return false
-	_danmaku_layer = CanvasLayer.new()
-	_danmaku_layer.name = "BQC_DanmakuLayer"
-	_danmaku_layer.layer = 80
-	get_tree().root.add_child(_danmaku_layer)
-	_danmaku_root = Control.new()
-	_danmaku_root.name = "DanmakuRoot"
-	_danmaku_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_danmaku_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_danmaku_layer.add_child(_danmaku_root)
-	return true
+	if get_tree() == null or get_tree().root == null:
+		return false
+	var layer := CanvasLayer.new()
+	layer.name = "BQC_DanmakuLayer"
+	layer.layer = 80
+	var root := Control.new()
+	root.name = "DanmakuRoot"
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(root)
+	_danmaku_layer = layer
+	_danmaku_root = root
+	_danmaku_layer_pending = true
+	# 启动时 root 可能正在 setup children，直接 add_child 会失败且不报错返回；
+	# 用 call_deferred 延后到当前帧末尾入树，_process 下一帧会重试并返回 true。
+	get_tree().root.add_child.call_deferred(layer)
+	return layer.is_inside_tree()
 
 
 func _hook_danmaku_players() -> void:
