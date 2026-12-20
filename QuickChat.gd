@@ -20,6 +20,9 @@ const DEFAULT_BOX_POS := Vector2(330, 36)
 const ORIGINAL_QUICK_MESSAGES := ["我的", "好球", "进攻", "我来", "OK"]
 const MODE_BUBBLE := "bubble"
 const MODE_DANMAKU := "danmaku"
+const LAYOUT_VERTICAL := "vertical"
+const LAYOUT_HORIZONTAL := "horizontal"
+const LAYOUT_MAX_PER_LINE := 5
 const DANMAKU_FONT_SIZE := 26
 const DANMAKU_OUTLINE_SIZE := 5
 const DANMAKU_LANES := 5
@@ -57,6 +60,9 @@ var _layout_norm := Vector2.ZERO
 var _filter_non_original := false
 var _mode := MODE_BUBBLE
 var _draft_mode := MODE_BUBBLE
+var _button_layout := LAYOUT_VERTICAL
+var _draft_layout := LAYOUT_VERTICAL
+var _fast_content: Container
 var _danmaku_alpha := 0.10
 var _draft_alpha := 0.10
 var _alpha_slider: HSlider
@@ -64,6 +70,7 @@ var _alpha_label: Label
 
 var _filter_check: CheckBox
 var _mode_btn: Button
+var _layout_mode_btn: Button
 var _danmaku_layer: CanvasLayer
 var _danmaku_root: Control
 var _danmaku_layer_pending := false
@@ -149,6 +156,18 @@ func reset() -> void:
 		b.queue_free()
 	_extras.clear()
 
+	if is_instance_valid(_box) and is_instance_valid(_fast_content):
+		for b in _originals:
+			if not is_instance_valid(b):
+				continue
+			var op = b.get_parent()
+			if op != null and op != _box:
+				op.remove_child(b)
+			if b.get_parent() != _box:
+				_box.add_child(b)
+		_fast_content.queue_free()
+		_fast_content = null
+
 	if is_instance_valid(_box):
 		for i in range(_originals.size()):
 			var b = _originals[i]
@@ -173,11 +192,14 @@ func reset() -> void:
 	_layout_btn = null
 	_filter_check = null
 	_mode_btn = null
+	_layout_mode_btn = null
 	_alpha_slider = null
 	_alpha_label = null
 	_filter_non_original = false
 	_mode = MODE_BUBBLE
 	_draft_mode = MODE_BUBBLE
+	_button_layout = LAYOUT_VERTICAL
+	_draft_layout = LAYOUT_VERTICAL
 	_danmaku_alpha = 0.10
 	_draft_alpha = 0.10
 
@@ -267,7 +289,6 @@ func _make_extra_button():
 	if b is Button:
 		b.name = "BQC_Fast_%d" % (_extras.size() + 6)
 	_extras.append(b)
-	_box.add_child(b)
 	return b
 
 
@@ -298,13 +319,72 @@ func _apply_entries() -> void:
 			b.visible = false
 			b.set_process_input(false)
 
-	# 按钮多了容器要够高，否则竖排会超出
-	var base_w: float = _box_size.x if _box_size.x > 1.0 else 41.0
-	var base_h: float = _box_size.y if _box_size.y > 1.0 else 286.0
-	var need_h: float = _box.get_combined_minimum_size().y
-	var min_h: float = maxf(base_h, need_h)
-	_box.custom_minimum_size = Vector2(_box_min.x, min_h)
-	_box.size = Vector2(base_w, min_h)
+	_rebuild_fast_layout(need)
+
+
+func _rebuild_fast_layout(need: int) -> void:
+	if not is_instance_valid(_box):
+		return
+	# 先把所有快捷按钮从旧容器摘出来（原版 5 个按钮或上次生成的排列容器）
+	for b in _buttons:
+		if not is_instance_valid(b):
+			continue
+		var p = b.get_parent()
+		if p != null:
+			p.remove_child(b)
+	if is_instance_valid(_fast_content):
+		_fast_content.queue_free()
+		_fast_content = null
+	# 统一按钮宽度：原版竖排按钮宽约 41；太窄（单字符图标）会变成 8px 细条，按内容最小宽度取大值
+	var btn_w: float = maxf(41.0, _box_size.x if _box_size.x > 1.0 else 41.0)
+	for i in range(mini(need, _buttons.size())):
+		var bb = _buttons[i]
+		if is_instance_valid(bb):
+			btn_w = maxf(btn_w, minf(72.0, bb.get_combined_minimum_size().x))
+	for i in range(mini(need, _buttons.size())):
+		var bb2 = _buttons[i]
+		if is_instance_valid(bb2):
+			bb2.custom_minimum_size = Vector2(btn_w, maxf(40.0, bb2.custom_minimum_size.y))
+	var content: Container
+	if _button_layout == LAYOUT_HORIZONTAL:
+		# 横排：每排最多 5 个，6-9 个自动换到下一排；高度最多 2 排，不再拉长一列
+		var rows := VBoxContainer.new()
+		rows.name = "BQC_FastRows"
+		rows.add_theme_constant_override("separation", 6)
+		var row_count: int = int(ceil(float(need) / float(LAYOUT_MAX_PER_LINE)))
+		for r in range(row_count):
+			var row := HBoxContainer.new()
+			row.name = "BQCRow%d" % r
+			row.add_theme_constant_override("separation", 6)
+			rows.add_child(row)
+			for i in range(r * LAYOUT_MAX_PER_LINE, mini(need, (r + 1) * LAYOUT_MAX_PER_LINE)):
+				var b = _buttons[i] if i < _buttons.size() else null
+				if is_instance_valid(b):
+					row.add_child(b)
+		content = rows
+	else:
+		# 竖排：每列最多 5 个，6-9 个自动换到右侧下一列；高度最多 5 行
+		var cols := HBoxContainer.new()
+		cols.name = "BQC_FastCols"
+		cols.add_theme_constant_override("separation", 8)
+		var col_count: int = int(ceil(float(need) / float(LAYOUT_MAX_PER_LINE)))
+		for c in range(col_count):
+			var col := VBoxContainer.new()
+			col.name = "BQCCol%d" % c
+			col.add_theme_constant_override("separation", 4)
+			cols.add_child(col)
+			for i in range(c * LAYOUT_MAX_PER_LINE, mini(need, (c + 1) * LAYOUT_MAX_PER_LINE)):
+				var b2 = _buttons[i] if i < _buttons.size() else null
+				if is_instance_valid(b2):
+					col.add_child(b2)
+		content = cols
+	content.name = "BQC_FastContent"
+	_fast_content = content
+	_box.add_child(content)
+	# 外层仍用游戏原来的 FastMessageBox（位置由游戏脚本每帧更新），尺寸只包住内容
+	var cmin: Vector2 = content.get_combined_minimum_size()
+	_box.custom_minimum_size = cmin
+	_box.size = cmin
 
 
 # ============================ 数据读写 ============================
@@ -359,6 +439,7 @@ func _load_options() -> void:
 	_layout_norm = Vector2.ZERO
 	_filter_non_original = false
 	_mode = MODE_BUBBLE
+	_button_layout = LAYOUT_VERTICAL
 	_danmaku_alpha = 0.10
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
@@ -376,6 +457,9 @@ func _load_options() -> void:
 	_mode = str(data.get("mode", MODE_BUBBLE))
 	if _mode != MODE_BUBBLE and _mode != MODE_DANMAKU:
 		_mode = MODE_BUBBLE
+	_button_layout = str(data.get("button_layout", LAYOUT_VERTICAL))
+	if _button_layout != LAYOUT_VERTICAL and _button_layout != LAYOUT_HORIZONTAL:
+		_button_layout = LAYOUT_VERTICAL
 	_danmaku_alpha = clampf(float(data.get("alpha", 0.10)), 0.05, 1.0)
 
 
@@ -395,6 +479,7 @@ func _write_state() -> void:
 		"slots": slots,
 		"filter_non_original": _filter_non_original,
 		"mode": _mode,
+		"button_layout": _button_layout,
 		"alpha": _danmaku_alpha,
 	}, "\t"))
 	f.close()
@@ -580,7 +665,6 @@ func _open_layout_ui() -> void:
 	root.add_child(bar)
 
 	var bar_spacer_1 := Control.new()
-	bar_spacer_1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar.add_child(bar_spacer_1)
 
 	var save_btn := Button.new()
@@ -608,7 +692,6 @@ func _open_layout_ui() -> void:
 	bar.add_child(cancel_btn)
 
 	var bar_spacer_2 := Control.new()
-	bar_spacer_2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar.add_child(bar_spacer_2)
 
 
@@ -783,7 +866,7 @@ func _ensure_ui() -> void:
 	vbox.add_child(title)
 
 	var hint := Label.new()
-	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字 · 气泡/弹幕模式可切换，默认气泡"
+	hint.text = "最多 9 条 · 第 N 条对应数字键 N · 内容最长 5 字 · 气泡/弹幕可切换 · 按钮排列可切换（竖排每列≤5 / 横排每排≤5）"
 	hint.add_theme_font_size_override("font_size", 16)
 	hint.modulate = Color(1, 1, 1, 0.6)
 	vbox.add_child(hint)
@@ -798,6 +881,13 @@ func _ensure_ui() -> void:
 	_mode_btn.add_theme_font_size_override("font_size", 18)
 	_mode_btn.pressed.connect(_on_mode_btn_pressed)
 	options_row.add_child(_mode_btn)
+
+	_layout_mode_btn = Button.new()
+	_layout_mode_btn.focus_mode = Control.FOCUS_NONE
+	_layout_mode_btn.custom_minimum_size = Vector2(200, 40)
+	_layout_mode_btn.add_theme_font_size_override("font_size", 18)
+	_layout_mode_btn.pressed.connect(_on_layout_btn_pressed)
+	options_row.add_child(_layout_mode_btn)
 
 	_filter_check = CheckBox.new()
 	_filter_check.text = "屏蔽非原版快捷发言"
@@ -837,7 +927,6 @@ func _ensure_ui() -> void:
 	vbox.add_child(scroll)
 
 	_rows_box = VBoxContainer.new()
-	_rows_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rows_box.add_theme_constant_override("separation", 4)
 	scroll.add_child(_rows_box)
 
@@ -862,7 +951,6 @@ func _ensure_ui() -> void:
 	bar.add_child(reset_btn)
 
 	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar.add_child(spacer)
 
 	var cancel_btn := Button.new()
@@ -890,6 +978,7 @@ func _open_ui() -> void:
 		return
 	_draft = _clone_entries(_entries)
 	_draft_mode = _mode
+	_draft_layout = _button_layout
 	_draft_alpha = _danmaku_alpha
 	_rebuild_rows()
 	if is_instance_valid(_filter_check):
@@ -898,6 +987,7 @@ func _open_ui() -> void:
 		_alpha_slider.set_value_no_signal(_draft_alpha)
 	_on_alpha_changed(_draft_alpha)
 	_update_mode_btn_text()
+	_update_layout_btn_text()
 	_layer.visible = true
 	_ui_open = true
 
@@ -956,7 +1046,6 @@ func _make_row(i: int) -> void:
 	msg.placeholder_text = "发言内容"
 	msg.max_length = MAX_MESSAGE_LEN
 	msg.custom_minimum_size = Vector2(0, ROW_HEIGHT)
-	msg.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	msg.add_theme_font_size_override("font_size", 20)
 	msg.text_changed.connect(_on_message_changed.bind(i))
 	row.add_child(msg)
@@ -1012,6 +1101,8 @@ func _on_add_pressed() -> void:
 
 func _on_reset_pressed() -> void:
 	_draft = _clone_entries(_defaults)
+	_draft_layout = LAYOUT_VERTICAL
+	_update_layout_btn_text()
 	_draft_alpha = DANMAKU_ALPHA
 	if is_instance_valid(_alpha_slider):
 		_alpha_slider.set_value_no_signal(_draft_alpha)
@@ -1051,6 +1142,7 @@ func _on_save_pressed() -> void:
 	if is_instance_valid(_filter_check):
 		_filter_non_original = _filter_check.button_pressed
 	_mode = _draft_mode
+	_button_layout = _draft_layout
 	_danmaku_alpha = clampf(_draft_alpha, 0.05, 1.0)
 	_write_state()
 	_apply_entries()
@@ -1073,6 +1165,22 @@ func _apply_mode() -> void:
 func _on_mode_btn_pressed() -> void:
 	_draft_mode = MODE_DANMAKU if _draft_mode == MODE_BUBBLE else MODE_BUBBLE
 	_update_mode_btn_text()
+
+
+func _on_layout_btn_pressed() -> void:
+	_draft_layout = LAYOUT_HORIZONTAL if _draft_layout == LAYOUT_VERTICAL else LAYOUT_VERTICAL
+	_update_layout_btn_text()
+
+
+func _update_layout_btn_text() -> void:
+	if not is_instance_valid(_layout_mode_btn):
+		return
+	if _draft_layout == LAYOUT_HORIZONTAL:
+		_layout_mode_btn.text = "排列：横排（每排≤5）"
+		_layout_mode_btn.tooltip_text = "当前：横排排列，每排最多 5 个，6-9 个自动换到下一排；高度最多 2 排，不会拉长一列。点击切回竖排。"
+	else:
+		_layout_mode_btn.text = "排列：竖排（每列≤5）"
+		_layout_mode_btn.tooltip_text = "当前：竖排排列，每列最多 5 个，6-9 个自动换到右侧下一列；高度最多 5 行，不会把一列拉长。点击切成横排。"
 
 
 func _update_mode_btn_text() -> void:
