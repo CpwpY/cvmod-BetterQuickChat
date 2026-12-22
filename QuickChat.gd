@@ -1,12 +1,12 @@
 extends Node
-## BetterQuickChat 2.0 — 快捷发言自定义 + 纯弹幕显示（0.70+）
+## BetterQuickChat 2.2.1 — 快捷发言自定义（气泡/弹幕可切换、按钮竖排/横排，0.70+）
 ## 通过 ModLoader 的 aux_script 接口加载：apply(mod_root) 启用，reset() 停用。
 ##
 ## 做法：游戏里「快捷发言」那 5 个按钮就是普通节点，表情/内容/颜色都是可写属性。
 ## 本 mod 启动时读 user://BetterQuickChat.json，把自定义内容写进这些按钮；
 ## 不够就追加新按钮（最多 9 个，对应数字键 1-9），多了就隐藏。
-## 2.0：快捷发言只以 B 站式弹幕显示（玩家名：内容，从屏幕上方飘过，渐入渐出，大字体），
-## 不再显示角色头顶气泡；仍可改快捷发言内容/颜色/表情/9 条；可屏蔽非原版快捷发言。
+## 2.2.0：气泡/弹幕可切换（默认气泡）、按钮竖排/横排可切换。
+## 2.2.1：修复 9 条时键盘数字键 6-9 不响应（重排后按槽位重写按钮的 index），竖/横排 1-9 均对应。
 
 const MOD_TAG := "[QuickChat]"
 const CONFIG_PATH := "user://BetterQuickChat.json"
@@ -385,6 +385,19 @@ func _rebuild_fast_layout(need: int) -> void:
 	var cmin: Vector2 = content.get_combined_minimum_size()
 	_box.custom_minimum_size = cmin
 	_box.size = cmin
+	# 原生 OneFastMessageButton._ready() 用 get_index()+1 设数字键 index；BQC 把按钮放进嵌套列/排后，
+	# 第 2 组按钮的局部索引会变成 1-4，导致数字键 6-9 无响应、1-4 额外命中。入树后按 BQC 槽位顺序重写。
+	_sync_button_keys()
+	call_deferred("_sync_button_keys")
+
+
+func _sync_button_keys() -> void:
+	if not _booted or not is_instance_valid(_box):
+		return
+	for i in range(mini(_buttons.size(), MAX_SLOTS)):
+		var b = _buttons[i]
+		if is_instance_valid(b) and b is Button:
+			b.set("index", str(i + 1))
 
 
 # ============================ 数据读写 ============================
