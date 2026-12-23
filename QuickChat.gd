@@ -1,5 +1,5 @@
 extends Node
-## BetterQuickChat 2.2.1 — 快捷发言自定义（气泡/弹幕可切换、按钮竖排/横排，0.70+）
+## BetterQuickChat 2.2.2 — 快捷发言自定义（气泡/弹幕可切换、按钮竖排/横排） — 仅适配 0.73.0+
 ## 通过 ModLoader 的 aux_script 接口加载：apply(mod_root) 启用，reset() 停用。
 ##
 ## 做法：游戏里「快捷发言」那 5 个按钮就是普通节点，表情/内容/颜色都是可写属性。
@@ -7,6 +7,8 @@ extends Node
 ## 不够就追加新按钮（最多 9 个，对应数字键 1-9），多了就隐藏。
 ## 2.2.0：气泡/弹幕可切换（默认气泡）、按钮竖排/横排可切换。
 ## 2.2.1：修复 9 条时键盘数字键 6-9 不响应（重排后按槽位重写按钮的 index），竖/横排 1-9 均对应。
+## 2.2.2：适配 0.73.0 默认快捷发言翻译键 MsgQuickChat*：键原样写回原生按钮由 tr() 翻译发送；
+##        内部/配置保存键（旧默认译文迁移为键），编辑器显示 tr(键)，过滤按键与多语言译文识别。
 
 const MOD_TAG := "[QuickChat]"
 const CONFIG_PATH := "user://BetterQuickChat.json"
@@ -17,7 +19,15 @@ const MAX_ICON_LEN := 6
 const MAX_MESSAGE_LEN := 5
 const ROW_HEIGHT := 42.0
 const DEFAULT_BOX_POS := Vector2(330, 36)
-const ORIGINAL_QUICK_MESSAGES := ["我的", "好球", "进攻", "我来", "OK"]
+const ORIGINAL_QUICK_MESSAGES := ["MsgQuickChatMine", "MsgQuickChatNice", "MsgQuickChatAttack", "MsgQuickChatGotIt", "MsgQuickChatOk"]
+# 0.73.0 自带 en / ja / zh_CN / zh_TW 的原版快捷发言译文；用于跨语言过滤与旧配置默认项迁移。
+const ORIGINAL_QUICK_TRANSLATIONS := {
+	"MsgQuickChatMine": ["Mine", "こっち", "我的"],
+	"MsgQuickChatNice": ["Nice", "ナイス", "好球"],
+	"MsgQuickChatAttack": ["Spike", "アタック", "进攻", "進攻"],
+	"MsgQuickChatGotIt": ["On it", "任せて", "我来", "我來"],
+	"MsgQuickChatOk": ["OK"],
+}
 const MODE_BUBBLE := "bubble"
 const MODE_DANMAKU := "danmaku"
 const LAYOUT_VERTICAL := "vertical"
@@ -221,6 +231,41 @@ func _process(_delta: float) -> void:
 		_hook_danmaku_players()
 
 
+# ============================ 快捷发言文本（0.73 翻译键） ============================
+
+func _is_default_quick_key(raw: String) -> bool:
+	return ORIGINAL_QUICK_MESSAGES.has(raw)
+
+
+func _display_message(raw: String) -> String:
+	var s := str(raw)
+	if _is_default_quick_key(s):
+		return str(tr(s)).substr(0, MAX_MESSAGE_LEN)
+	return s.substr(0, MAX_MESSAGE_LEN)
+
+
+func _canonical_message(raw: String) -> String:
+	# 默认项统一存 0.73 原生翻译键；旧配置里的原版译文（含简中旧默认）迁移为键，其余自定义保留原文。
+	var s := str(raw)
+	if _is_default_quick_key(s):
+		return s
+	for key in ORIGINAL_QUICK_MESSAGES:
+		if s == str(tr(key)):
+			return key
+		var variants: Array = ORIGINAL_QUICK_TRANSLATIONS.get(key, [])
+		if variants.has(s):
+			return key
+	return s.substr(0, MAX_MESSAGE_LEN)
+
+
+func _button_message(raw: String) -> String:
+	# 原生按钮的 message 若是默认键须完整保留，由游戏 _pressed() 动态 tr() 后 clip 发送。
+	var s := str(raw)
+	if _is_default_quick_key(s):
+		return s
+	return s.substr(0, MAX_MESSAGE_LEN)
+
+
 # ============================ 快捷发言容器 ============================
 
 func _ensure_box() -> void:
@@ -310,7 +355,7 @@ func _apply_entries() -> void:
 		if i < need:
 			var e: Dictionary = _entries[i]
 			b.text = str(e.get("icon", ""))
-			b.set("message", str(e.get("message", "")).substr(0, MAX_MESSAGE_LEN))
+			b.set("message", _button_message(str(e.get("message", ""))))
 			b.set("color", e.get("color", Color.WHITE))
 			b.set("clip_text", true)
 			b.visible = true
@@ -433,7 +478,7 @@ func _load_entries() -> Array:
 		if not (raw is Dictionary):
 			continue
 		var icon := str(raw.get("icon", ""))
-		var msg := str(raw.get("message", "")).substr(0, MAX_MESSAGE_LEN)
+		var msg := _canonical_message(str(raw.get("message", "")))
 		if msg == "":
 			continue
 		var col := Color(1, 1, 1)
@@ -1055,7 +1100,7 @@ func _make_row(i: int) -> void:
 	row.add_child(icon)
 
 	var msg := LineEdit.new()
-	msg.text = str(e.get("message", ""))
+	msg.text = _display_message(str(e.get("message", "")))
 	msg.placeholder_text = "发言内容"
 	msg.max_length = MAX_MESSAGE_LEN
 	msg.custom_minimum_size = Vector2(0, ROW_HEIGHT)
@@ -1090,7 +1135,7 @@ func _on_icon_changed(text: String, i: int) -> void:
 
 func _on_message_changed(text: String, i: int) -> void:
 	if i >= 0 and i < _draft.size():
-		_draft[i]["message"] = text
+		_draft[i]["message"] = _canonical_message(text)
 
 
 func _on_color_changed(color: Color, i: int) -> void:
@@ -1133,13 +1178,11 @@ func _on_save_pressed() -> void:
 	var cleaned: Array = []
 	for e in _draft:
 		var icon := str(e.get("icon", ""))
-		var msg := str(e.get("message", ""))
+		var msg := _canonical_message(str(e.get("message", "")))
 		if msg.strip_edges() == "":
 			continue
 		if icon == "":
-			icon = msg.substr(0, 1)
-		if msg.length() > MAX_MESSAGE_LEN:
-			msg = msg.substr(0, MAX_MESSAGE_LEN)
+			icon = _display_message(msg).substr(0, 1)
 		cleaned.append({
 			"icon": icon,
 			"message": msg,
@@ -1291,9 +1334,15 @@ func _on_danmaku_message(player) -> void:
 
 func _is_original_quick_message(msg: String) -> bool:
 	var s: String = msg.strip_edges()
-	for m in ORIGINAL_QUICK_MESSAGES:
-		if s == str(m):
+	for key in ORIGINAL_QUICK_MESSAGES:
+		if s == str(key):
 			return true
+		if s == str(tr(key)).substr(0, MAX_MESSAGE_LEN).strip_edges():
+			return true
+		var variants: Array = ORIGINAL_QUICK_TRANSLATIONS.get(key, [])
+		for v in variants:
+			if s == str(v).substr(0, MAX_MESSAGE_LEN).strip_edges():
+				return true
 	return false
 
 
